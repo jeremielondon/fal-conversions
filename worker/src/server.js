@@ -3,6 +3,14 @@ import { verifyAndParse, extractConversion, fetchEmailFromStripe } from "./strip
 import { verifyTallySignature, extractLead } from "./tally-handler.js";
 import { uploadConversionEvent, hashEmailHex } from "./data-manager.js";
 import { loadStore, putClickId, getClickId } from "./attribution-store.js";
+import {
+  loadPendingStore,
+  putPending,
+  duePending,
+  dropPending,
+  bumpAttempt,
+  pendingCount,
+} from "./pending-store.js";
 
 const PORT = Number(process.env.PORT || 3020);
 const MAX_BODY = 1_000_000; // 1 MB — Stripe events are small
@@ -12,28 +20,19 @@ const ALLOWED_ORIGINS = (process.env.ATTRIBUTION_ALLOWED_ORIGIN || "https://fran
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
-// How long the Stripe webhook waits for the matching gclid beacon before falling
-// back to an email-only upload (kept well under Stripe's webhook timeout).
-const MATCH_WAIT_MS = Number(process.env.ATTRIBUTION_MATCH_WAIT_MS || 5000);
+
+// A queued sale is uploaded once it's this old — long enough that the browser
+// beacon carrying the gclid has certainly arrived (it trails the Stripe webhook
+// by seconds, because TicketingHub finalises the order after the payment).
+// Google credits offline conversions within 24-48h anyway, so waiting minutes
+// costs nothing and removes the race entirely.
+const READY_MS = Number(process.env.PENDING_READY_MS || 3 * 60 * 1000); // 3 min
+const FLUSH_INTERVAL_MS = Number(process.env.PENDING_FLUSH_INTERVAL_MS || 30 * 1000);
+// How long to keep re-trying a sale we can't identify at all before dropping it.
+const GIVE_UP_MS = Number(process.env.PENDING_GIVE_UP_MS || 60 * 60 * 1000); // 1h
 
 loadStore();
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/**
- * The gclid beacon (thank-you page) and the Stripe webhook race by a second or
- * two. Poll the store briefly so the webhook can attach the gclid instead of
- * uploading email-only. Returns the click-id entry, or undefined on timeout.
- */
-async function waitForClickId(orderRef, budgetMs) {
-  const deadline = Date.now() + Math.max(0, budgetMs);
-  for (;;) {
-    const hit = getClickId(orderRef);
-    if (hit) return hit;
-    if (Date.now() >= deadline) return undefined;
-    await sleep(400);
-  }
-}
+loadPendingStore();
 
 /** CORS headers for the /attribution/link endpoint (echo allowed origin only). */
 function corsHeaders(req) {
@@ -71,10 +70,90 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+/**
+ * Upload every queued sale that's had time to be matched with its gclid.
+ *
+ * Runs every FLUSH_INTERVAL_MS, single-flight. For each due sale: attach the ad
+ * click id + hashed email the booking page beaconed for this order reference,
+ * fall back to re-reading the buyer's email from Stripe (TicketingHub attaches
+ * it to the charge only after the webhook fires), then upload.
+ *
+ * Uploading organic sales is safe by construction: Google only credits a
+ * conversion it can tie to a real ad click, so an email-only upload for a sale
+ * that never saw an ad simply doesn't count.
+ */
+let flushing = false;
+async function flushPending() {
+  if (flushing) return;
+  flushing = true;
+  try {
+    for (const entry of duePending(READY_MS)) {
+      const conv = { ...entry };
+
+      const hit = conv.orderRef ? getClickId(conv.orderRef) : undefined;
+      if (hit) {
+        conv.gclid = hit.gclid;
+        conv.gbraid = hit.gbraid;
+        conv.wbraid = hit.wbraid;
+        conv.emailHash = conv.emailHash || hit.emailHash;
+      }
+
+      const identified = () =>
+        Boolean(conv.email || conv.emailHash || conv.gclid || conv.gbraid || conv.wbraid);
+
+      if (!identified()) {
+        conv.email = await fetchEmailFromStripe({ chargeId: conv.chargeId, customerId: conv.customerId });
+      }
+
+      if (!identified()) {
+        const age = Date.now() - entry.firstSeen;
+        if (age >= GIVE_UP_MS) {
+          console.log(
+            `[queue] drop order=${conv.orderId} ref=${conv.orderRef || "-"}: no_identifier after ${Math.round(age / 60000)}min`
+          );
+          dropPending(conv.orderId);
+        } else {
+          bumpAttempt(conv.orderId);
+        }
+        continue;
+      }
+
+      const result = await uploadConversionEvent(conv);
+      if (result.ok) {
+        console.log(
+          `[data-manager] uploaded order=${conv.orderId} ref=${conv.orderRef || "-"} gclid=${conv.gclid ? "y" : "n"} email=${(conv.email || conv.emailHash) ? "y" : "n"} ${conv.amount} ${conv.currency} (${(entry.sources || []).join("+") || "-"}) requestId=${result.requestId || "-"}`
+        );
+        dropPending(conv.orderId);
+        continue;
+      }
+
+      if (result.retryable) {
+        // Transient (5xx/429/network/oauth): keep it queued and try again next
+        // tick. transactionId keeps the eventual upload idempotent; the store TTL
+        // drops it after 24h if the upstream never recovers.
+        console.warn(
+          `[data-manager] upload retry order=${conv.orderId} attempt=${entry.attempts + 1} status=${result.status || "-"}: ${result.error}`
+        );
+        bumpAttempt(conv.orderId);
+        continue;
+      }
+
+      console.error(
+        `[data-manager] upload FAILED order=${conv.orderId} status=${result.status || "-"}: ${result.error}`
+      );
+      dropPending(conv.orderId);
+    }
+  } catch (err) {
+    console.error("[queue] flush error:", err.message);
+  } finally {
+    flushing = false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   // Health (cx43 healthcheck hits http://127.0.0.1:PORT/health)
   if (req.method === "GET" && (req.url === "/health" || req.url === "/healthz")) {
-    return send(res, 200, { status: "ok" });
+    return send(res, 200, { status: "ok", pending: pendingCount() });
   }
 
   if (req.method === "POST" && req.url === "/webhook/stripe") {
@@ -93,53 +172,15 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { received: true, skipped: conv.skip });
     }
 
-    // Enrich with the gclid + hashed email the booking page beaconed for this
-    // order reference (joins on the "OR-xx" TicketingHub ref read from the
-    // PI/charge description; TicketingHub charges carry no inline email).
-    if (conv.orderRef) {
-      const hit = await waitForClickId(conv.orderRef, MATCH_WAIT_MS);
-      if (hit) {
-        conv.gclid = hit.gclid;
-        conv.gbraid = hit.gbraid;
-        conv.wbraid = hit.wbraid;
-        conv.emailHash = hit.emailHash;
-      }
-    }
-
-    // Last resort: TicketingHub attaches the buyer's email to the charge only
-    // *after* the webhook fires, so the payload looks identifier-less even for
-    // ad-driven sales (beacon misses cross-device, private windows, cleared
-    // storage). Re-read the charge so the sale still ships an enhanced-conversion
-    // email. Google credits it only if it can match a real ad click, so organic
-    // sales cannot inflate the count.
-    if (!conv.email && !conv.emailHash && !conv.gclid && !conv.gbraid && !conv.wbraid) {
-      conv.email = await fetchEmailFromStripe({ chargeId: conv.chargeId, customerId: conv.customerId });
-    }
-
-    // Need ≥1 identifier: email from the charge, hashed email from the beacon, or
-    // an ad click id. Organic sales with none (no inline email, no beacon) → skip.
-    if (!conv.email && !conv.emailHash && !conv.gclid && !conv.gbraid && !conv.wbraid) {
-      console.log(`[webhook] skip ${event.id} (${event.type}): no_identifier ref=${conv.orderRef || "-"}`);
-      return send(res, 200, { received: true, skipped: "no_identifier" });
-    }
-
-    const result = await uploadConversionEvent(conv);
-    if (result.ok) {
-      console.log(
-        `[data-manager] uploaded order=${conv.orderId} ref=${conv.orderRef || "-"} gclid=${conv.gclid ? "y" : "n"} email=${(conv.email || conv.emailHash) ? "y" : "n"} ${conv.amount} ${conv.currency} (${event.type}) requestId=${result.requestId || "-"}`
-      );
-      return send(res, 200, { received: true, uploaded: true });
-    }
-
-    console.error(
-      `[data-manager] upload FAILED order=${conv.orderId} status=${result.status || "-"} retryable=${result.retryable}: ${result.error}`
+    // Queue it and ack straight away. The upload happens in flushPending() a few
+    // minutes later, once the gclid beacon for this order has had time to land —
+    // trying to join them inside this request is what silently dropped real
+    // ad-driven sales (see pending-store.js).
+    const status = putPending(conv, event.type);
+    console.log(
+      `[queue] ${status || "rejected"} order=${conv.orderId} ref=${conv.orderRef || "-"} ${conv.amount} ${conv.currency} (${event.type})`
     );
-    if (result.retryable) {
-      // 500 → Stripe retries with backoff; transactionId keeps it idempotent.
-      return send(res, 500, { error: "upstream error, will retry" });
-    }
-    // Permanent failure (bad config/data): ack so Stripe doesn't hammer the endpoint.
-    return send(res, 200, { received: true, uploaded: false, error: result.error });
+    return send(res, 200, { received: true, queued: Boolean(status) });
   }
 
   // Thank-you page beacon: {orderRef, gclid, gbraid?, wbraid?} captured
@@ -233,4 +274,10 @@ server.listen(PORT, "0.0.0.0", () => {
     ATTRIBUTION_ALLOWED_ORIGIN: ALLOWED_ORIGINS.join(","),
     ATTRIBUTION_STORE_PATH: process.env.ATTRIBUTION_STORE_PATH || "(memory)",
   });
+  console.log(
+    `[queue] flushing every ${FLUSH_INTERVAL_MS / 1000}s, uploading sales older than ${READY_MS / 1000}s`
+  );
+  // One pass at boot picks up anything queued before a restart/redeploy.
+  flushPending();
+  setInterval(flushPending, FLUSH_INTERVAL_MS);
 });
