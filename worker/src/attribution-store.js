@@ -77,10 +77,18 @@ export function loadStore() {
 }
 
 /**
- * Record click ids for an order reference. First-touch wins: once a ref has a
- * click id, a later ping can't overwrite it (guards against a duplicate/late
- * beacon clobbering the real ad click).
- * @returns {boolean} true if a valid ref + at least one click id was stored/kept.
+ * Record the identifiers beaconed for an order reference: an ad click id when
+ * the buyer came from an ad, and/or the hashed buyer email.
+ *
+ * Since 2026-08-05 the booking page beacons on EVERY sale, not only the ones
+ * carrying a gclid — so an email-only entry is legitimate and must be kept
+ * (rejecting it was what made organic sales indistinguishable from a broken
+ * beacon). At least one identifier is still required.
+ *
+ * First-touch wins, with one exception: an entry that has no click id may be
+ * upgraded by a later beacon that does carry one — never the reverse, so a
+ * duplicate/late beacon can't clobber the real ad click.
+ * @returns {boolean} true if a valid ref + at least one identifier was stored/kept.
  */
 export function putClickId(orderRef, { gclid, gbraid, wbraid, emailHash } = {}) {
   const ref = normRef(orderRef);
@@ -92,9 +100,16 @@ export function putClickId(orderRef, { gclid, gbraid, wbraid, emailHash } = {}) 
     emailHash: emailHash && EMAILHASH_RE.test(String(emailHash)) ? String(emailHash) : undefined,
     ts: Date.now(),
   };
-  // beacon always carries a click id; the emailHash rides along as a second identifier
-  if (!entry.gclid && !entry.gbraid && !entry.wbraid) return false;
-  if (map.has(ref)) return true; // first-touch — keep the original
+  const hasClickId = Boolean(entry.gclid || entry.gbraid || entry.wbraid);
+  if (!hasClickId && !entry.emailHash) return false;
+
+  const existing = map.get(ref);
+  if (existing) {
+    const existingHasClickId = Boolean(existing.gclid || existing.gbraid || existing.wbraid);
+    if (existingHasClickId || !hasClickId) return true; // first-touch — keep the original
+    // upgrade: the stored entry was email-only, this beacon carries the ad click
+    entry.emailHash = entry.emailHash || existing.emailHash;
+  }
   map.set(ref, entry);
   persist();
   return true;

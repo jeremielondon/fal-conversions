@@ -1,5 +1,5 @@
 <!--
-  FAL Visites — Attribution gclid des tours publics (TicketingHub → worker).
+  FAL Visites — Attribution des ventes tours publics (TicketingHub → worker).
 
   OÙ L'INSTALLER : Ghost → Settings → Code injection → SITE HEADER (site-wide).
   Site-wide pour capter le gclid quelle que soit la page d'atterrissage de la pub
@@ -14,11 +14,21 @@
         ["checkout_analytics","purchase",{ …, "reference":"OR-E7", … }]
     (vérifié en live : origin https://assets.ticketinghub.com). On y lit
     `order.reference` (= "OR-xx", exactement ce que le worker lit dans la
-    description du PaymentIntent Stripe) et on l'envoie au worker avec le gclid.
+    description du PaymentIntent Stripe) et on l'envoie au worker.
 
   FLUX : pub (gclid) → localStorage → écoute du message d'achat → sendBeacon
-  {orderRef, gclid} → worker /attribution/link → jointure sur OR-xx côté Stripe
-  → conversion Google Ads avec gclid (exact match) + email (enhanced).
+  {orderRef, email, gclid?} → worker /attribution/link → jointure sur OR-xx côté
+  Stripe → conversion Google Ads avec gclid (exact match) + email (enhanced).
+
+  ⚠️ 2026-08-05 — LE BEACON N'EST PLUS CONDITIONNÉ AU GCLID.
+  Avant, le snippet sortait en silence quand localStorage n'avait pas de gclid
+  (`if (!click) return;`). Conséquence : une vente sans gclid ne laissait AUCUNE
+  trace nulle part, donc impossible de distinguer « vente organique » de « snippet
+  ou widget cassé » — on a diagnostiqué à l'aveugle pendant un mois. Désormais on
+  poste TOUJOURS, gclid ou pas : chaque vente laisse une ligne
+  `[attribution] link ref=OR-xx gclid=y|n email=y` dans les logs du worker.
+  Aucun risque d'inflation : Google ne crédite que ce qu'il relie à un vrai clic
+  pub (prouvé — un lead uploadé sans gclid n'a jamais été compté).
 -->
 <script>
 (function () {
@@ -67,6 +77,15 @@
     return null;
   }
 
+  /** sendBeacon peut refuser (quota, payload) → fetch keepalive en secours. */
+  function post(payload) {
+    var body = JSON.stringify(payload);
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain" }))) return;
+    } catch (e) {}
+    try { fetch(ENDPOINT, { method: "POST", body: body, keepalive: true, mode: "cors" }); } catch (e) {}
+  }
+
   var sentRefs = {};
   window.addEventListener("message", function (e) {
     if (!originOk(e.origin)) return;
@@ -74,16 +93,15 @@
     if (!order || !order.reference) return;
     var ref = String(order.reference).toUpperCase();
     if (!/^OR-[A-Z0-9]+$/.test(ref) || sentRefs[ref]) return;
-
-    var click = readClick();
-    if (!click) return; // réservation organique → rien à attribuer
     sentRefs[ref] = 1;
+
+    // On poste TOUJOURS — même sans click id (cf. entête). L'email du client
+    // (le charge Stripe n'en porte pas au moment du webhook) sert d'identifiant ;
+    // le worker le hashe côté serveur, jamais stocké/loggé en clair.
+    var click = readClick() || {};
     try {
-      // l'email du client (le charge Stripe n'en porte pas) sert de 2e identifiant ;
-      // le worker le hashe côté serveur, jamais stocké/loggé en clair.
       var email = (order.customer && order.customer.email) || undefined;
-      var payload = { orderRef: ref, gclid: click.gclid, gbraid: click.gbraid, wbraid: click.wbraid, email: email };
-      navigator.sendBeacon(ENDPOINT, new Blob([JSON.stringify(payload)], { type: "text/plain" }));
+      post({ orderRef: ref, gclid: click.gclid, gbraid: click.gbraid, wbraid: click.wbraid, email: email });
     } catch (e2) {}
   }, false);
 })();
