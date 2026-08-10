@@ -3,6 +3,7 @@ import { verifyAndParse, extractConversion, fetchEmailFromStripe } from "./strip
 import { verifyTallySignature, extractLead } from "./tally-handler.js";
 import { uploadConversionEvent, hashEmailHex } from "./data-manager.js";
 import { loadStore, putClickId, getClickId } from "./attribution-store.js";
+import { loadLeadStore, putLead, getLead, leadCount } from "./lead-store.js";
 import {
   loadPendingStore,
   putPending,
@@ -31,7 +32,17 @@ const FLUSH_INTERVAL_MS = Number(process.env.PENDING_FLUSH_INTERVAL_MS || 30 * 1
 // How long to keep re-trying a sale we can't identify at all before dropping it.
 const GIVE_UP_MS = Number(process.env.PENDING_GIVE_UP_MS || 60 * 60 * 1000); // 1h
 
+// A sale with no TicketingHub reference ("OR-xx") wasn't booked through the widget:
+// it's a private tour quoted via Tally and paid through a Stripe payment link. It
+// gets its own conversion action so real private-tour revenue is never mixed into
+// tour_purchase. Unset → legacy behaviour (everything lands on the default action).
+const PRIVATE_WON_ACTION = process.env.GOOGLE_ADS_PRIVATE_WON_CONVERSION_ACTION || "";
+// Floor below which an unreferenced charge is noise, not a tour (the visites
+// account gets card-testing residue: 91 micro-charges, £0.31-0.95).
+const PRIVATE_MIN_AMOUNT = Number(process.env.PRIVATE_TOUR_MIN_AMOUNT || 20);
+
 loadStore();
+loadLeadStore();
 loadPendingStore();
 
 /** CORS headers for the /attribution/link endpoint (echo allowed origin only). */
@@ -89,20 +100,48 @@ async function flushPending() {
   try {
     for (const entry of duePending(READY_MS)) {
       const conv = { ...entry };
-
-      const hit = conv.orderRef ? getClickId(conv.orderRef) : undefined;
-      if (hit) {
-        conv.gclid = hit.gclid;
-        conv.gbraid = hit.gbraid;
-        conv.wbraid = hit.wbraid;
-        conv.emailHash = conv.emailHash || hit.emailHash;
-      }
+      const isPrivateTour = !conv.orderRef && Boolean(PRIVATE_WON_ACTION);
+      let leadMatched = false;
 
       const identified = () =>
         Boolean(conv.email || conv.emailHash || conv.gclid || conv.gbraid || conv.wbraid);
 
-      if (!identified()) {
-        conv.email = await fetchEmailFromStripe({ chargeId: conv.chargeId, customerId: conv.customerId });
+      if (isPrivateTour && Number(conv.amount) < PRIVATE_MIN_AMOUNT) {
+        console.log(
+          `[queue] drop order=${conv.orderId}: below private-tour floor (${conv.amount} ${conv.currency})`
+        );
+        dropPending(conv.orderId);
+        continue;
+      }
+
+      if (isPrivateTour) {
+        // Quoted through Tally, paid weeks later by payment link: there's no order
+        // reference to join on, so match the buyer against the leads we recorded at
+        // quote time and reuse the gclid of that original click.
+        if (!identified()) {
+          conv.email = await fetchEmailFromStripe({ chargeId: conv.chargeId, customerId: conv.customerId });
+        }
+        const emailHex = conv.emailHash || (conv.email ? hashEmailHex(conv.email) : undefined);
+        const lead = emailHex ? getLead(emailHex) : undefined;
+        if (lead) {
+          leadMatched = true;
+          conv.gclid = lead.gclid;
+          conv.gbraid = lead.gbraid;
+          conv.wbraid = lead.wbraid;
+        }
+        conv.conversionActionId = PRIVATE_WON_ACTION;
+      } else {
+        const hit = conv.orderRef ? getClickId(conv.orderRef) : undefined;
+        if (hit) {
+          conv.gclid = hit.gclid;
+          conv.gbraid = hit.gbraid;
+          conv.wbraid = hit.wbraid;
+          conv.emailHash = conv.emailHash || hit.emailHash;
+        }
+
+        if (!identified()) {
+          conv.email = await fetchEmailFromStripe({ chargeId: conv.chargeId, customerId: conv.customerId });
+        }
       }
 
       if (!identified()) {
@@ -120,8 +159,11 @@ async function flushPending() {
 
       const result = await uploadConversionEvent(conv);
       if (result.ok) {
+        const what = isPrivateTour
+          ? `private_won order=${conv.orderId} lead_match=${leadMatched ? "y" : "n"}`
+          : `order=${conv.orderId} ref=${conv.orderRef || "-"}`;
         console.log(
-          `[data-manager] uploaded order=${conv.orderId} ref=${conv.orderRef || "-"} gclid=${conv.gclid ? "y" : "n"} email=${(conv.email || conv.emailHash) ? "y" : "n"} ${conv.amount} ${conv.currency} (${(entry.sources || []).join("+") || "-"}) requestId=${result.requestId || "-"}`
+          `[data-manager] uploaded ${what} gclid=${conv.gclid ? "y" : "n"} email=${(conv.email || conv.emailHash) ? "y" : "n"} ${conv.amount} ${conv.currency} (${(entry.sources || []).join("+") || "-"}) requestId=${result.requestId || "-"}`
         );
         dropPending(conv.orderId);
         continue;
@@ -153,7 +195,7 @@ async function flushPending() {
 const server = http.createServer(async (req, res) => {
   // Health (cx43 healthcheck hits http://127.0.0.1:PORT/health)
   if (req.method === "GET" && (req.url === "/health" || req.url === "/healthz")) {
-    return send(res, 200, { status: "ok", pending: pendingCount() });
+    return send(res, 200, { status: "ok", pending: pendingCount(), leads: leadCount() });
   }
 
   if (req.method === "POST" && req.url === "/webhook/stripe") {
@@ -243,6 +285,15 @@ const server = http.createServer(async (req, res) => {
       conversionActionId: process.env.GOOGLE_ADS_LEAD_CONVERSION_ACTION,
     });
     if (result.ok) {
+      // Remember the click behind this quote: the tour is paid later by payment
+      // link, and that charge carries no order reference to join on — the hashed
+      // email is the only bridge back to this gclid.
+      putLead(hashEmailHex(lead.email), {
+        gclid: lead.gclid,
+        gbraid: lead.gbraid,
+        wbraid: lead.wbraid,
+        submissionId: lead.orderId,
+      });
       console.log(
         `[data-manager] uploaded lead=${lead.orderId} ${lead.value ?? "-"} ${lead.currency} gclid=${lead.gclid ? "y" : "n"} requestId=${result.requestId || "-"}`
       );
@@ -268,6 +319,9 @@ server.listen(PORT, "0.0.0.0", () => {
     TALLY_SIGNING_SECRET: present("TALLY_SIGNING_SECRET"),
     GOOGLE_ADS_CONVERSION_ACTION: present("GOOGLE_ADS_CONVERSION_ACTION"),
     GOOGLE_ADS_LEAD_CONVERSION_ACTION: present("GOOGLE_ADS_LEAD_CONVERSION_ACTION"),
+    GOOGLE_ADS_PRIVATE_WON_CONVERSION_ACTION: PRIVATE_WON_ACTION
+      ? "✓"
+      : "✗ unset (private tours fall back to tour_purchase)",
     GOOGLE_ADS_CUSTOMER_ID: present("GOOGLE_ADS_CUSTOMER_ID"),
     GOOGLE_CLIENT_ID: present("GOOGLE_CLIENT_ID"),
     GOOGLE_REFRESH_TOKEN: present("GOOGLE_REFRESH_TOKEN"),

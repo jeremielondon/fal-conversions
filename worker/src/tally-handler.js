@@ -9,11 +9,23 @@ import crypto from "node:crypto";
  * (https://tally.so/help/webhooks). Verify on the RAW body, before JSON.parse.
  *
  * Form 3l8vMk ("🏛️ Tours Privés Londres") → lead. The "Budget" number field
- * (EUR) becomes the conversion value so Smart Bidding favours bigger jobs; the
- * optional hidden "gclid" field gives exact-match attribution on top of email.
+ * (EUR) becomes the conversion value, capped (see LEAD_VALUE_CAP); the optional
+ * hidden "gclid" field gives exact-match attribution on top of email.
  */
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+/**
+ * Ceiling applied to the self-declared budget before it becomes a conversion value.
+ *
+ * The declared budget turned out to predict nothing (reconciliation 2026-08-10):
+ * the lead who typed 1000 € never paid, the one who typed 200 € paid £180. Sent
+ * raw, that single 1000 € entry outweighs five real ones and Smart Bidding ends
+ * up chasing whoever types the biggest number. Capping keeps the ordering signal
+ * (a 400 € job still outranks a 100 € one) without letting one optimistic figure
+ * dominate the bidding. The truth comes from private_tour_won instead.
+ */
+const LEAD_VALUE_CAP = Number(process.env.TALLY_LEAD_VALUE_CAP || 400);
 
 /** Verify the tally-signature header against our own HMAC (constant-time). Throws on mismatch. */
 export function verifyTallySignature(rawBody, signatureHeader, secret) {
@@ -58,10 +70,11 @@ export function extractLead(payload) {
   }
   if (!email || !EMAIL_RE.test(String(email))) return { skip: "no_email" };
 
-  // budget (EUR) → conversion value; left undefined falls back to the action default downstream
+  // budget (EUR) → conversion value, capped; left undefined falls back to the action default downstream
   const budgetRaw = pickValue(fields, { type: "INPUT_NUMBER", labelIncludes: "budget" });
   const budget = Number(budgetRaw);
-  const value = Number.isFinite(budget) && budget > 0 ? budget : undefined;
+  const value =
+    Number.isFinite(budget) && budget > 0 ? Math.min(budget, LEAD_VALUE_CAP) : undefined;
 
   // optional hidden gclid → exact-match attribution
   const gclid = pickValue(fields, { labelIncludes: "gclid" });
