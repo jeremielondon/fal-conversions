@@ -1,6 +1,6 @@
 # FAL Tracking Worker — Stripe webhook → Google Ads Enhanced Conversions
 # Lean Node service. No build step (plain ESM JS).
-FROM node:22-alpine
+FROM node:22.23.4-alpine
 
 WORKDIR /app
 ENV NODE_ENV=production
