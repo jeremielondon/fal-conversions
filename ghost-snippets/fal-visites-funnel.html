@@ -1,0 +1,157 @@
+<!--
+  FAL Visites — Mesure du tunnel de réservation (TicketingHub + Tally → GA4 + PostHog).
+
+  OÙ L'INSTALLER : Ghost → Settings → Code injection → SITE HEADER, APRÈS le
+  snippet d'attribution gclid. Ne fait rien sur les pages sans widget TicketingHub
+  ni formulaire Tally de devis privé.
+
+  POURQUOI (2026-11-15) : GA4 ne voyait que les pages vues. On ne savait pas OÙ
+  les visiteurs payés abandonnaient (915 clics Booking FR → 4 ventes en 90 j).
+
+  ÉTAPES ÉMISES PAR LE WIDGET (postMessage, origin *.ticketinghub.com, relevées
+  en live le 15/11/2026) :
+    ["opened"]
+    ["checkout_analytics","select_date"]
+    ["checkout_analytics","select_time"]
+    ["checkout_analytics","view_tickets",[tiers…]]
+    ["checkout_analytics","add_tickets_to_cart",[{price:"GBP 29.00",quantity:1,…}]]
+    ["checkout_analytics","view_shipping"]          ← écran coordonnées
+    ["checkout_analytics","page_view",{page_path}]  ← /times, /tickets, /customer, …
+    ["checkout_analytics","purchase",{reference:"OR-xx",…}]
+
+  ÉVÉNEMENTS ENVOYÉS (mêmes noms dans GA4 et PostHog) :
+    th_widget_open · th_select_date · th_select_time · add_to_cart ·
+    begin_checkout · th_step (chaque écran du widget, step=/customer…) · purchase
+    lead_form_view · lead_form_step · generate_lead (formulaire Tally tours privés)
+
+  GTM (GTM-5BZBVQWW) — à créer une fois :
+    · Variables couche de données : funnel_event, funnel_params
+    · Déclencheur : Événement personnalisé = fal_funnel
+    · Balise GA4 Event, ID G-94D1NH5B76, nom = {{DLV funnel_event}},
+      paramètres tour, page_path, step, value, currency, transaction_id, items
+      (lus dans funnel_params.*)
+
+  ⚠️ Ces événements ne doivent JAMAIS être importés comme conversion PRINCIPALE
+  dans Google Ads : les ventes y remontent déjà côté serveur (tour_purchase,
+  private_tour_lead, private_tour_won). Les importer = double comptage.
+
+  PostHog : chargé UNIQUEMENT sur ces pages (offre gratuite). Sans consentement
+  « performance » : aucune persistance (mémoire seule, rien sur l'appareil).
+  Avec consentement : cookie PostHog normal (visiteur reconnu entre pages).
+-->
+<script>
+(function () {
+  // Clé PUBLIQUE du projet PostHog « Français à Londres » (id 351480, UE) —
+  // faite pour être dans le code client.
+  var POSTHOG_KEY = "phc_qkBrBpYDaf6DmuUkY5UFM2WkAwQvSnBxn994ekAqbqA3";
+  var POSTHOG_HOST = "https://eu.i.posthog.com";
+
+  var hasWidget = !!document.querySelector('script[src*="ticketinghub.com/checkout.js"]');
+  var isVisitePage = /\/(visites-guidees|visite-guidee|tours-prives|releve-de-la-garde|marches-de-noel)/.test(location.pathname);
+  if (!hasWidget && !isVisitePage) return;
+
+  var tour = (document.querySelector("h1") || {}).textContent || document.title;
+  tour = String(tour).trim().slice(0, 100);
+  var base = { tour: tour, page_path: location.pathname };
+
+  // ---- PostHog (chargé seulement ici) ----
+  function performanceConsent() {
+    try {
+      var m = document.cookie.match(/CookieScriptConsent=([^;]+)/);
+      if (!m) return false;
+      var c = JSON.parse(decodeURIComponent(m[1]));
+      return String(c.categories || "").indexOf("performance") !== -1;
+    } catch (e) { return false; }
+  }
+  if (POSTHOG_KEY.indexOf("__") !== 0) {
+    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once unregister set_config opt_in_capturing opt_out_capturing get_distinct_id reset startSessionRecording stopSessionRecording".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
+    posthog.init(POSTHOG_KEY, {
+      api_host: POSTHOG_HOST,
+      persistence: performanceConsent() ? "localStorage+cookie" : "memory",
+      capture_pageview: true,
+      capture_pageleave: true,          // donne le temps passé sur la page
+      autocapture: true,
+      session_recording: { maskAllInputs: true },
+      person_profiles: "identified_only"
+    });
+    posthog.register({ site: "francaisalondres.com", tour: tour });
+    // Consentement donné après le chargement → on passe en persistance normale.
+    ["CookieScriptAccept", "CookieScriptAcceptAll"].forEach(function (evName) {
+      window.addEventListener(evName, function () {
+        if (performanceConsent()) try { posthog.set_config({ persistence: "localStorage+cookie" }); } catch (e) {}
+      });
+    });
+  }
+
+  // ---- Envoi commun GA4 (via GTM/gtag) + PostHog ----
+  function send(name, params) {
+    var p = {}; var k;
+    for (k in base) p[k] = base[k];
+    for (k in (params || {})) p[k] = params[k];
+    // GA4 : PAS de gtag("event") direct — testé le 15/11, le GA4 chargé par GTM
+    // l'ignore (aucun hit). C'est la balise GTM « GA4 — Tunnel visites »
+    // (déclencheur : événement personnalisé fal_funnel) qui relaie vers GA4.
+    // funnel_params: null d'abord — GTM fusionne les objets poussés, sinon la
+    // valeur d'un add_to_cart resterait collée aux événements suivants.
+    try {
+      window.dataLayer = window.dataLayer || [];
+      window.dataLayer.push({ funnel_params: null });
+      window.dataLayer.push({ event: "fal_funnel", funnel_event: name, funnel_params: p });
+    } catch (e) {}
+    try { if (window.posthog && window.posthog.capture) window.posthog.capture(name, p); } catch (e) {}
+  }
+
+  function parsePrice(s) {
+    var m = String(s || "").match(/([A-Z]{3})\s*([\d.]+)/);
+    return m ? { currency: m[1], amount: parseFloat(m[2]) } : null;
+  }
+  function cart(tiers) {
+    var value = 0, currency = "GBP", qty = 0, items = [];
+    (tiers || []).forEach(function (t) {
+      var pr = parsePrice(t.price); var q = +t.quantity || 0;
+      if (!pr || !q) return;
+      value += pr.amount * q; currency = pr.currency; qty += q;
+      items.push({ item_name: tour, item_variant: t.tier_name, price: pr.amount, quantity: q });
+    });
+    return { value: Math.round(value * 100) / 100, currency: currency, tickets: qty, items: items };
+  }
+
+  var lastCart = null, seen = {};
+  function once(key) { if (seen[key]) return false; seen[key] = 1; return true; }
+
+  function onTicketingHub(arr) {
+    if (arr[0] === "opened") { send("th_widget_open"); return; }
+    if (arr[0] !== "checkout_analytics") return;
+    var ev = arr[1], data = arr[2];
+    switch (ev) {
+      case "select_date": send("th_select_date"); break;
+      case "select_time": send("th_select_time"); break;
+      case "add_tickets_to_cart": lastCart = cart(data); send("add_to_cart", lastCart); break;
+      case "view_shipping": if (once("begin_checkout")) send("begin_checkout", lastCart || {}); break;
+      case "page_view": if (data && data.page_path) send("th_step", { step: data.page_path }); break;
+      case "purchase":
+        if (!data || !data.reference) break;
+        var ref = String(data.reference).toUpperCase();
+        if (!once("purchase:" + ref)) break;
+        var p = lastCart || {};
+        send("purchase", { transaction_id: ref, value: p.value, currency: p.currency || "GBP", tickets: p.tickets, items: p.items });
+        break;
+    }
+  }
+
+  function onTally(msg) {
+    var ev = msg && msg.event;
+    if (ev === "Tally.FormLoaded" && once("lead_form_view")) send("lead_form_view", { form_id: msg.payload && msg.payload.formId });
+    else if (ev === "Tally.FormPageView") send("lead_form_step", { form_page: msg.payload && msg.payload.page });
+    else if (ev === "Tally.FormSubmitted" && once("generate_lead")) send("generate_lead", { form_id: msg.payload && msg.payload.formId });
+  }
+
+  window.addEventListener("message", function (e) {
+    var host = ""; try { host = new URL(e.origin).hostname; } catch (x) { return; }
+    var d = e.data;
+    if (typeof d === "string") { try { d = JSON.parse(d); } catch (x) { return; } }
+    if (/(^|\.)ticketinghub\.com$/.test(host) && Array.isArray(d) && d.length) onTicketingHub(d);
+    else if (/(^|\.)tally\.so$/.test(host) && d && typeof d === "object") onTally(d);
+  }, false);
+})();
+</script>
