@@ -1,0 +1,68 @@
+<!-- FAL Visites — Attribution gclid des tours publics (TicketingHub → worker) -->
+<script>
+(function () {
+  var ENDPOINT = "https://hook-stripe.francaisalondres.com/attribution/link";
+  var STORE = "fal_click";
+  try {
+    var qs = new URLSearchParams(location.search);
+    var found = {};
+    ["gclid", "gbraid", "wbraid"].forEach(function (k) { var v = qs.get(k); if (v) found[k] = v; });
+    if (Object.keys(found).length) { found.ts = Date.now(); localStorage.setItem(STORE, JSON.stringify(found)); }
+  } catch (e) {}
+  function readClick() {
+    try { var c = JSON.parse(localStorage.getItem(STORE) || "null"); if (c && (c.gclid || c.gbraid || c.wbraid)) return c; } catch (e) {}
+    return null;
+  }
+  function originOk(o) { try { return /(^|\.)ticketinghub\.com$/.test(new URL(o).hostname); } catch (e) { return false; } }
+  function extractOrder(data) {
+    var arr; try { arr = (typeof data === "string") ? JSON.parse(data) : data; } catch (e) { return null; }
+    if (!Array.isArray(arr) || !arr.length) return null;
+    if (arr[0] === "checkout_analytics" && arr[1] === "purchase" && arr[2] && arr[2].reference) return arr[2];
+    if (arr[0] === "ticketinghub:checkout:order:confirmed" && arr[1] && arr[1].reference) return arr[1];
+    return null;
+  }
+  function post(payload) {
+    var body = JSON.stringify(payload);
+    try { if (navigator.sendBeacon && navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain" }))) return; } catch (e) {}
+    try { fetch(ENDPOINT, { method: "POST", body: body, keepalive: true, mode: "cors" }); } catch (e) {}
+  }
+  // Secours (13/12/2026) : le widget redirige souvent avant le message d'achat.
+  // Si la page a un clic pub, on signale chaque écran de paiement atteint ;
+  // le worker rattache la vente de la même visite payée juste après.
+  var CHECKOUT_ENDPOINT = "https://hook-stripe.francaisalondres.com/attribution/checkout";
+  var PAY_STEPS = { "/customer": 1, "/summary": 1, "/payment": 1, "/success": 1 };
+  var cid = "";
+  function checkoutId() {
+    if (cid) return cid;
+    try { cid = crypto.randomUUID(); } catch (e) { cid = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12); }
+    return cid;
+  }
+  function postTo(url, payload) {
+    var body = JSON.stringify(payload);
+    try { if (navigator.sendBeacon && navigator.sendBeacon(url, new Blob([body], { type: "text/plain" }))) return; } catch (e) {}
+    try { fetch(url, { method: "POST", body: body, keepalive: true, mode: "cors" }); } catch (e) {}
+  }
+  var sentRefs = {};
+  window.addEventListener("message", function (e) {
+    if (!originOk(e.origin)) return;
+    var arr; try { arr = (typeof e.data === "string") ? JSON.parse(e.data) : e.data; } catch (x) { arr = null; }
+    if (Array.isArray(arr) && arr[0] === "checkout_analytics" && arr[1] === "page_view" && arr[2] && PAY_STEPS[arr[2].page_path]) {
+      var c = readClick();
+      if (c) { try { postTo(CHECKOUT_ENDPOINT, { cid: checkoutId(), step: arr[2].page_path, tour: location.pathname, gclid: c.gclid, gbraid: c.gbraid, wbraid: c.wbraid }); } catch (e3) {} }
+    }
+    var order = extractOrder(e.data);
+    if (!order || !order.reference) return;
+    var ref = String(order.reference).toUpperCase();
+    if (!/^OR-[A-Z0-9]+$/.test(ref) || sentRefs[ref]) return;
+    sentRefs[ref] = 1;
+    // On poste TOUJOURS, gclid ou pas : sinon une vente sans gclid ne laisse
+    // aucune trace et on ne peut plus distinguer organique de snippet cassé.
+    var click = readClick() || {};
+    try {
+      var email = (order.customer && order.customer.email) || undefined;
+      post({ orderRef: ref, gclid: click.gclid, gbraid: click.gbraid, wbraid: click.wbraid, email: email });
+    } catch (e2) {}
+  }, false);
+})();
+</script>
+<!-- Fin FAL Visites — Attribution gclid des tours publics (TicketingHub → worker) -->
