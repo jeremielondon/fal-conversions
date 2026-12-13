@@ -21,7 +21,8 @@
 
   ÉVÉNEMENTS ENVOYÉS (mêmes noms dans GA4 et PostHog) :
     th_widget_open · th_select_date · th_select_time · add_to_cart ·
-    begin_checkout · th_step (chaque écran du widget, step=/customer…) · purchase
+    begin_checkout · th_step (chaque écran du widget, step=/customer…) ·
+    th_success (écran de confirmation, fiable) · purchase (souvent perdu, cf. 13/12)
     lead_form_view · lead_form_step · generate_lead (formulaire Tally tours privés)
 
   GTM (GTM-5BZBVQWW) — à créer une fois :
@@ -124,11 +125,18 @@
     if (arr[0] !== "checkout_analytics") return;
     var ev = arr[1], data = arr[2];
     switch (ev) {
-      case "select_date": send("th_select_date"); break;
-      case "select_time": send("th_select_time"); break;
+      // Le widget n'envoie aujourd'hui aucune donnée avec ces deux étapes (vérifié
+      // le 13/12) : si un jour il transmet la date/l'heure, on la garde.
+      case "select_date": send("th_select_date", (data && typeof data === "object") ? { selection: data } : {}); break;
+      case "select_time": send("th_select_time", (data && typeof data === "object") ? { selection: data } : {}); break;
       case "add_tickets_to_cart": lastCart = cart(data); send("add_to_cart", lastCart); break;
       case "view_shipping": if (once("begin_checkout")) send("begin_checkout", lastCart || {}); break;
-      case "page_view": if (data && data.page_path) send("th_step", { step: data.page_path }); break;
+      case "page_view":
+        if (data && data.page_path) send("th_step", { step: data.page_path });
+        // L'écran /success arrive avant la redirection, contrairement au message
+        // "purchase" souvent perdu (13/12) : il compte les achats de façon fiable.
+        if (data && data.page_path === "/success" && once("th_success")) send("th_success", lastCart || {});
+        break;
       case "purchase":
         if (!data || !data.reference) break;
         var ref = String(data.reference).toUpperCase();

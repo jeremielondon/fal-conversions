@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { tourKey } from "./checkout-store.js";
 
 /**
  * Signature verification only needs the webhook secret. The API key is what lets
@@ -95,6 +96,9 @@ export function extractOrderRef(event) {
 export function extractConversion(event) {
   const when = toRfc3339(event.created);
   const orderRef = extractOrderRef(event);
+  // Tour name from the description ("OR-RR British Museum £") — used to match a
+  // sale to an ad checkout when the thank-you beacon never arrived.
+  const tour = tourKey(event.data?.object?.description) || undefined;
 
   if (event.type === "checkout.session.completed") {
     const s = event.data.object;
@@ -110,6 +114,7 @@ export function extractConversion(event) {
       currency: s.currency,
       orderId: s.payment_intent || s.id,
       orderRef,
+      tour,
       customerId: typeof s.customer === "string" ? s.customer : s.customer?.id,
       eventTimestamp: when,
     };
@@ -129,6 +134,7 @@ export function extractConversion(event) {
       currency: c.currency,
       orderId: c.payment_intent || c.id,
       orderRef,
+      tour,
       chargeId: c.id,
       customerId: typeof c.customer === "string" ? c.customer : c.customer?.id,
       eventTimestamp: when,

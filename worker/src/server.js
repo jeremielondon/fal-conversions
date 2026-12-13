@@ -3,6 +3,7 @@ import { verifyAndParse, extractConversion, fetchEmailFromStripe } from "./strip
 import { verifyTallySignature, extractLead } from "./tally-handler.js";
 import { uploadConversionEvent, hashEmailHex } from "./data-manager.js";
 import { loadStore, putClickId, getClickId } from "./attribution-store.js";
+import { loadCheckouts, putCheckout, matchCheckout } from "./checkout-store.js";
 import { loadLeadStore, putLead, getLead, leadCount } from "./lead-store.js";
 import {
   loadPendingStore,
@@ -44,6 +45,7 @@ const PRIVATE_MIN_AMOUNT = Number(process.env.PRIVATE_TOUR_MIN_AMOUNT || 20);
 loadStore();
 loadLeadStore();
 loadPendingStore();
+loadCheckouts();
 
 /** CORS headers for the /attribution/link endpoint (echo allowed origin only). */
 function corsHeaders(req) {
@@ -137,6 +139,22 @@ async function flushPending() {
           conv.gbraid = hit.gbraid;
           conv.wbraid = hit.wbraid;
           conv.emailHash = conv.emailHash || hit.emailHash;
+        }
+
+        // No click from the thank-you beacon (often lost: the widget redirects
+        // before posting the order reference). Fall back to the ad checkout of
+        // the same tour that reached the payment screens just before the charge.
+        if (!conv.gclid && !conv.gbraid && !conv.wbraid) {
+          const saleTs = Date.parse(conv.eventTimestamp || "");
+          const m = matchCheckout({ tour: conv.tour, saleTs });
+          if (m && !m.ambiguous) {
+            conv.gclid = m.gclid;
+            conv.gbraid = m.gbraid;
+            conv.wbraid = m.wbraid;
+            console.log(`[checkout] matched ref=${conv.orderRef || "-"} tour=${conv.tour} step=${m.step}`);
+          } else if (m?.ambiguous) {
+            console.log(`[checkout] ambiguous ref=${conv.orderRef || "-"} tour=${conv.tour} candidates=${m.ambiguous}: not attributed`);
+          }
         }
 
         if (!identified()) {
@@ -257,6 +275,40 @@ const server = http.createServer(async (req, res) => {
         emailHash,
       });
       console.log(`[attribution] link ref=${data?.orderRef || "-"} gclid=${data?.gclid ? "y" : "n"} email=${emailHash ? "y" : "n"} stored=${stored}`);
+      res.writeHead(stored ? 204 : 202, corsHeaders(req));
+      return res.end();
+    }
+  }
+
+  // Checkout-progress beacon: an ad visitor reached a payment screen of the
+  // widget. Only kept when it carries a click id (see checkout-store.js).
+  if (req.url === "/attribution/checkout") {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, corsHeaders(req));
+      return res.end();
+    }
+    if (req.method === "POST") {
+      const origin = req.headers.origin || "";
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) {
+        console.warn(`[checkout] rejected origin: ${origin}`);
+        return send(res, 403, { error: "forbidden origin" });
+      }
+      let data;
+      try {
+        const raw = await readRawBody(req);
+        data = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return send(res, 400, { error: "bad body" });
+      }
+      const stored = putCheckout({
+        cid: data?.cid,
+        step: data?.step,
+        tour: data?.tour,
+        gclid: data?.gclid,
+        gbraid: data?.gbraid,
+        wbraid: data?.wbraid,
+      });
+      if (stored) console.log(`[checkout] seen step=${data?.step} tour=${data?.tour ? "y" : "n"}`);
       res.writeHead(stored ? 204 : 202, corsHeaders(req));
       return res.end();
     }

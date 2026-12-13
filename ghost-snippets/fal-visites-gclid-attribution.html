@@ -29,10 +29,21 @@
   `[attribution] link ref=OR-xx gclid=y|n email=y` dans les logs du worker.
   Aucun risque d'inflation : Google ne crédite que ce qu'il relie à un vrai clic
   pub (prouvé — un lead uploadé sans gclid n'a jamais été compté).
+
+  ⚠️ 2026-12-13 — LE MESSAGE D'ACHAT SE PERD SOUVENT.
+  Le widget affiche son écran /success puis redirige la page ~0,2 s plus tard :
+  le message "purchase" (qui porte OR-xx) n'est alors jamais traité. 3 des 9
+  ventes venues des pubs du 15/11 au 12/12 ont été perdues ainsi (OR-QP, R8, RR).
+  En secours, si la page a un clic pub, on signale aussi au worker chaque écran
+  de paiement atteint (/customer, /summary, /payment, /success) avec la page de
+  la visite → /attribution/checkout. Le worker rattache la vente Stripe de la
+  même visite, payée juste après, s'il n'y a qu'un seul candidat.
 -->
 <script>
 (function () {
   var ENDPOINT = "https://hook-stripe.francaisalondres.com/attribution/link";
+  var CHECKOUT_ENDPOINT = "https://hook-stripe.francaisalondres.com/attribution/checkout";
+  var PAY_STEPS = { "/customer": 1, "/summary": 1, "/payment": 1, "/success": 1 };
   var STORE = "fal_click";
 
   // 1) Capture l'ad click id (gclid/gbraid/wbraid) en first-party (last paid click).
@@ -78,17 +89,44 @@
   }
 
   /** sendBeacon peut refuser (quota, payload) → fetch keepalive en secours. */
-  function post(payload) {
+  function post(payload, url) {
+    var target = url || ENDPOINT;
     var body = JSON.stringify(payload);
     try {
-      if (navigator.sendBeacon && navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain" }))) return;
+      if (navigator.sendBeacon && navigator.sendBeacon(target, new Blob([body], { type: "text/plain" }))) return;
     } catch (e) {}
-    try { fetch(ENDPOINT, { method: "POST", body: body, keepalive: true, mode: "cors" }); } catch (e) {}
+    try { fetch(target, { method: "POST", body: body, keepalive: true, mode: "cors" }); } catch (e) {}
+  }
+
+  // Identifiant de ce passage en caisse (un par chargement de page), sans donnée perso.
+  var cid = "";
+  function checkoutId() {
+    if (cid) return cid;
+    try { cid = crypto.randomUUID(); } catch (e) { cid = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12); }
+    return cid;
+  }
+
+  function parseMsg(data) {
+    try { return (typeof data === "string") ? JSON.parse(data) : data; } catch (e) { return null; }
   }
 
   var sentRefs = {};
   window.addEventListener("message", function (e) {
     if (!originOk(e.origin)) return;
+
+    // Secours : écran de paiement atteint par un visiteur venu d'une pub.
+    var arr = parseMsg(e.data);
+    if (Array.isArray(arr) && arr[0] === "checkout_analytics" && arr[1] === "page_view" &&
+        arr[2] && PAY_STEPS[arr[2].page_path]) {
+      var c = readClick();
+      if (c) {
+        try {
+          post({ cid: checkoutId(), step: arr[2].page_path, tour: location.pathname,
+                 gclid: c.gclid, gbraid: c.gbraid, wbraid: c.wbraid }, CHECKOUT_ENDPOINT);
+        } catch (e3) {}
+      }
+    }
+
     var order = extractOrder(e.data);
     if (!order || !order.reference) return;
     var ref = String(order.reference).toUpperCase();

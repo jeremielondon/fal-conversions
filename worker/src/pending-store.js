@@ -97,7 +97,7 @@ export function putPending(conv, eventType) {
   const existing = map.get(orderId);
   if (existing) {
     // First value wins for anything already known; later events only fill gaps.
-    for (const k of ["orderRef", "amount", "currency", "email", "chargeId", "customerId"]) {
+    for (const k of ["orderRef", "tour", "amount", "currency", "email", "chargeId", "customerId"]) {
       if (existing[k] === undefined && conv[k] !== undefined) existing[k] = conv[k];
     }
     if (eventType && !existing.sources.includes(eventType)) existing.sources.push(eventType);
@@ -108,6 +108,7 @@ export function putPending(conv, eventType) {
   map.set(orderId, {
     orderId,
     orderRef: conv.orderRef || undefined,
+    tour: conv.tour || undefined,
     amount: conv.amount,
     currency: conv.currency,
     email: conv.email,
